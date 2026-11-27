@@ -1,0 +1,2 @@
+# Barco ClickShare Button: let the logged-in user open its HID interfaces (needed by Wine).
+KERNEL=="hidraw*", ATTRS{idVendor}=="0600", ATTRS{idProduct}=="00ce", TAG+="uaccess", MODE="0660"

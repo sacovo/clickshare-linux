@@ -1,0 +1,564 @@
+diff --git a/dlls/dxgi/Makefile.in b/dlls/dxgi/Makefile.in
+index 6e66cfc..901d858 100644
+--- a/dlls/dxgi/Makefile.in
++++ b/dlls/dxgi/Makefile.in
+@@ -8,6 +8,7 @@ VER_PRODUCTVERSION = 6,0,6000,16386
+ SOURCES = \
+ 	adapter.c \
+ 	device.c \
++	duplication.c \
+ 	dxgi_main.c \
+ 	factory.c \
+ 	output.c \
+diff --git a/dlls/dxgi/csfb.h b/dlls/dxgi/csfb.h
+new file mode 100644
+index 0000000..f46fed9
+--- /dev/null
++++ b/dlls/dxgi/csfb.h
+@@ -0,0 +1,61 @@
++/* Copy of capture/csfb.h in this repo; keep in sync. */
++/*
++ * ClickShare frame buffer: shared-memory layout between cs-capture (Linux,
++ * Wayland screen capture) and the patched Wine dxgi.dll (desktop duplication).
++ *
++ * The file is CSFB_HEADER_SIZE bytes of header followed by nbuf frames of
++ * stride * height bytes each. The compositor writes captures straight into a
++ * frame that is not `latest`; once complete the writer bumps that frame's seq
++ * to an even value, then publishes it via `latest` and `frame_count`.
++ *
++ * A reader copies frame[latest] and accepts the copy only if buf_seq[latest]
++ * was even and unchanged before and after the copy.
++ *
++ * Shared by 64-bit Linux and 32-bit mingw code: keep every field naturally
++ * aligned so both ABIs agree on the layout.
++ */
++#ifndef CSFB_H
++#define CSFB_H
++
++#include <stdint.h>
++
++#define CSFB_MAGIC        0x42465343u /* "CSFB" */
++#define CSFB_VERSION      1u
++#define CSFB_NBUF         3u
++#define CSFB_HEADER_SIZE  4096u
++#define CSFB_DEFAULT_PATH "/dev/shm/clickshare-frame"
++
++/* Pixel formats, in memory byte order. */
++#define CSFB_FMT_BGRX 0u /* wl_shm XRGB8888 == DXGI_FORMAT_B8G8R8A8_UNORM (alpha undefined) */
++
++struct csfb_header
++{
++    uint32_t magic;
++    uint32_t version;
++    uint32_t width;
++    uint32_t height;
++    uint32_t stride;
++    uint32_t format;
++    uint32_t nbuf;
++    volatile uint32_t latest;            /* index of newest complete frame */
++    volatile uint64_t frame_count;       /* number of frames published, 0 = none yet */
++    volatile uint64_t timestamp_ns;      /* CLOCK_MONOTONIC of frame[latest] */
++    volatile uint64_t buf_seq[CSFB_NBUF];/* odd while the frame is being written */
++    uint32_t writer_pid;
++    uint32_t reserved;
++};
++
++_Static_assert(sizeof(struct csfb_header) == 80, "csfb_header layout");
++_Static_assert(__builtin_offsetof(struct csfb_header, frame_count) == 32, "csfb_header layout");
++
++static inline uint64_t csfb_frame_offset(const struct csfb_header *h, uint32_t i)
++{
++    return CSFB_HEADER_SIZE + (uint64_t)i * h->stride * h->height;
++}
++
++static inline uint64_t csfb_file_size(uint32_t stride, uint32_t height)
++{
++    return CSFB_HEADER_SIZE + (uint64_t)CSFB_NBUF * stride * height;
++}
++
++#endif
+diff --git a/dlls/dxgi/duplication.c b/dlls/dxgi/duplication.c
+new file mode 100644
+index 0000000..cd909ac
+--- /dev/null
++++ b/dlls/dxgi/duplication.c
+@@ -0,0 +1,422 @@
++/*
++ * IDXGIOutputDuplication backed by an external screen capture.
++ *
++ * Frames come from a shared-memory file written by a host-side capture
++ * process (cs-capture, using Wayland ext-image-copy-capture-v1); see csfb.h
++ * for the layout. Each new frame is uploaded into a D3D11 texture on the
++ * device the application passed to DuplicateOutput().
++ *
++ * The file defaults to /dev/shm/clickshare-frame and can be overridden with
++ * the WINE_DXGI_DUPLICATION_FILE environment variable (a Unix path). If it
++ * doesn't exist, DuplicateOutput() keeps failing with E_NOTIMPL so that
++ * applications fall back to other capture methods as before.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ */
++
++#include "dxgi_private.h"
++#include "csfb.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(dxgi);
++
++struct dxgi_output_duplication
++{
++    IDXGIOutputDuplication IDXGIOutputDuplication_iface;
++    LONG refcount;
++    struct wined3d_private_store private_store;
++
++    IDXGIOutput6 *output;
++    ID3D11Device *device;
++    ID3D11DeviceContext *context;
++    ID3D11Texture2D *texture;
++
++    HANDLE mapping;
++    const struct csfb_header *header;
++    UINT width, height;
++
++    uint64_t last_frame;
++    BOOL frame_acquired;
++};
++
++static inline struct dxgi_output_duplication *impl_from_IDXGIOutputDuplication(IDXGIOutputDuplication *iface)
++{
++    return CONTAINING_RECORD(iface, struct dxgi_output_duplication, IDXGIOutputDuplication_iface);
++}
++
++static BOOL csfb_header_valid(const struct csfb_header *h)
++{
++    return __atomic_load_n(&h->magic, __ATOMIC_ACQUIRE) == CSFB_MAGIC && h->version == CSFB_VERSION
++            && h->format == CSFB_FMT_BGRX && h->nbuf == CSFB_NBUF && h->width && h->height;
++}
++
++static HRESULT duplication_map_file(struct dxgi_output_duplication *dup)
++{
++    const char *unix_path = getenv("WINE_DXGI_DUPLICATION_FILE");
++    WCHAR *dos_path;
++    HANDLE file;
++
++    if (!unix_path) unix_path = CSFB_DEFAULT_PATH;
++    if (!(dos_path = wine_get_dos_file_name(unix_path)))
++        return E_NOTIMPL;
++
++    file = CreateFileW(dos_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++            NULL, OPEN_EXISTING, 0, NULL);
++    HeapFree(GetProcessHeap(), 0, dos_path);
++    if (file == INVALID_HANDLE_VALUE)
++    {
++        WARN("No frame source at %s, desktop duplication unavailable.\n", debugstr_a(unix_path));
++        return E_NOTIMPL;
++    }
++
++    dup->mapping = CreateFileMappingW(file, NULL, PAGE_READONLY, 0, 0, NULL);
++    CloseHandle(file);
++    if (!dup->mapping || !(dup->header = MapViewOfFile(dup->mapping, FILE_MAP_READ, 0, 0, 0)))
++    {
++        ERR("Failed to map %s.\n", debugstr_a(unix_path));
++        return E_FAIL;
++    }
++
++    if (!csfb_header_valid(dup->header))
++    {
++        WARN("Frame source %s is not ready.\n", debugstr_a(unix_path));
++        return E_NOTIMPL;
++    }
++
++    dup->width = dup->header->width;
++    dup->height = dup->header->height;
++    TRACE("Using frame source %s, %ux%u.\n", debugstr_a(unix_path), dup->width, dup->height);
++    return S_OK;
++}
++
++/* Upload frame[latest] into the texture; FALSE if the writer raced us or the source went away. */
++static BOOL duplication_upload_frame(struct dxgi_output_duplication *dup)
++{
++    const struct csfb_header *h = dup->header;
++    unsigned int attempt;
++
++    for (attempt = 0; attempt < 3; ++attempt)
++    {
++        uint32_t idx = __atomic_load_n(&h->latest, __ATOMIC_ACQUIRE);
++        uint64_t seq = __atomic_load_n(&h->buf_seq[idx], __ATOMIC_ACQUIRE);
++
++        if (idx >= CSFB_NBUF || (seq & 1))
++            continue;
++        /* wined3d consumes the data before UpdateSubresource() returns. */
++        ID3D11DeviceContext_UpdateSubresource(dup->context, (ID3D11Resource *)dup->texture, 0, NULL,
++                (const BYTE *)h + csfb_frame_offset(h, idx), h->stride, 0);
++        if (__atomic_load_n(&h->buf_seq[idx], __ATOMIC_ACQUIRE) == seq)
++            return TRUE;
++    }
++    return FALSE;
++}
++
++/* IUnknown methods */
++
++static HRESULT STDMETHODCALLTYPE dxgi_output_duplication_QueryInterface(IDXGIOutputDuplication *iface,
++        REFIID iid, void **object)
++{
++    TRACE("iface %p, iid %s, object %p.\n", iface, debugstr_guid(iid), object);
++
++    if (IsEqualGUID(iid, &IID_IDXGIOutputDuplication)
++            || IsEqualGUID(iid, &IID_IDXGIObject)
++            || IsEqualGUID(iid, &IID_IUnknown))
++    {
++        IUnknown_AddRef(iface);
++        *object = iface;
++        return S_OK;
++    }
++
++    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++    *object = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG STDMETHODCALLTYPE dxgi_output_duplication_AddRef(IDXGIOutputDuplication *iface)
++{
++    struct dxgi_output_duplication *dup = impl_from_IDXGIOutputDuplication(iface);
++    ULONG refcount = InterlockedIncrement(&dup->refcount);
++
++    TRACE("%p increasing refcount to %lu.\n", dup, refcount);
++
++    return refcount;
++}
++
++static void dxgi_output_duplication_destroy(struct dxgi_output_duplication *dup)
++{
++    if (dup->texture) ID3D11Texture2D_Release(dup->texture);
++    if (dup->context) ID3D11DeviceContext_Release(dup->context);
++    if (dup->device) ID3D11Device_Release(dup->device);
++    if (dup->header) UnmapViewOfFile(dup->header);
++    if (dup->mapping) CloseHandle(dup->mapping);
++    if (dup->output) IDXGIOutput6_Release(dup->output);
++    wined3d_private_store_cleanup(&dup->private_store);
++    free(dup);
++}
++
++static ULONG STDMETHODCALLTYPE dxgi_output_duplication_Release(IDXGIOutputDuplication *iface)
++{
++    struct dxgi_output_duplication *dup = impl_from_IDXGIOutputDuplication(iface);
++    ULONG refcount = InterlockedDecrement(&dup->refcount);
++
++    TRACE("%p decreasing refcount to %lu.\n", dup, refcount);
++
++    if (!refcount)
++        dxgi_output_duplication_destroy(dup);
++
++    return refcount;
++}
++
++/* IDXGIObject methods */
++
++static HRESULT STDMETHODCALLTYPE dxgi_output_duplication_SetPrivateData(IDXGIOutputDuplication *iface,
++        REFGUID guid, UINT data_size, const void *data)
++{
++    struct dxgi_output_duplication *dup = impl_from_IDXGIOutputDuplication(iface);
++
++    TRACE("iface %p, guid %s, data_size %u, data %p.\n", iface, debugstr_guid(guid), data_size, data);
++
++    return dxgi_set_private_data(&dup->private_store, guid, data_size, data);
++}
++
++static HRESULT STDMETHODCALLTYPE dxgi_output_duplication_SetPrivateDataInterface(IDXGIOutputDuplication *iface,
++        REFGUID guid, const IUnknown *object)
++{
++    struct dxgi_output_duplication *dup = impl_from_IDXGIOutputDuplication(iface);
++
++    TRACE("iface %p, guid %s, object %p.\n", iface, debugstr_guid(guid), object);
++
++    return dxgi_set_private_data_interface(&dup->private_store, guid, object);
++}
++
++static HRESULT STDMETHODCALLTYPE dxgi_output_duplication_GetPrivateData(IDXGIOutputDuplication *iface,
++        REFGUID guid, UINT *data_size, void *data)
++{
++    struct dxgi_output_duplication *dup = impl_from_IDXGIOutputDuplication(iface);
++
++    TRACE("iface %p, guid %s, data_size %p, data %p.\n", iface, debugstr_guid(guid), data_size, data);
++
++    return dxgi_get_private_data(&dup->private_store, guid, data_size, data);
++}
++
++static HRESULT STDMETHODCALLTYPE dxgi_output_duplication_GetParent(IDXGIOutputDuplication *iface,
++        REFIID riid, void **parent)
++{
++    struct dxgi_output_duplication *dup = impl_from_IDXGIOutputDuplication(iface);
++
++    TRACE("iface %p, riid %s, parent %p.\n", iface, debugstr_guid(riid), parent);
++
++    return IDXGIOutput6_QueryInterface(dup->output, riid, parent);
++}
++
++/* IDXGIOutputDuplication methods */
++
++static void STDMETHODCALLTYPE dxgi_output_duplication_GetDesc(IDXGIOutputDuplication *iface,
++        DXGI_OUTDUPL_DESC *desc)
++{
++    struct dxgi_output_duplication *dup = impl_from_IDXGIOutputDuplication(iface);
++
++    TRACE("iface %p, desc %p.\n", iface, desc);
++
++    memset(desc, 0, sizeof(*desc));
++    desc->ModeDesc.Width = dup->width;
++    desc->ModeDesc.Height = dup->height;
++    desc->ModeDesc.RefreshRate.Numerator = 60;
++    desc->ModeDesc.RefreshRate.Denominator = 1;
++    desc->ModeDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++    desc->ModeDesc.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE;
++    desc->Rotation = DXGI_MODE_ROTATION_IDENTITY;
++    desc->DesktopImageInSystemMemory = FALSE;
++}
++
++static HRESULT STDMETHODCALLTYPE dxgi_output_duplication_AcquireNextFrame(IDXGIOutputDuplication *iface,
++        UINT timeout, DXGI_OUTDUPL_FRAME_INFO *info, IDXGIResource **resource)
++{
++    struct dxgi_output_duplication *dup = impl_from_IDXGIOutputDuplication(iface);
++    const struct csfb_header *h = dup->header;
++    DWORD start = GetTickCount();
++    uint64_t frame;
++
++    TRACE("iface %p, timeout %u, info %p, resource %p.\n", iface, timeout, info, resource);
++
++    if (!info || !resource)
++        return E_INVALIDARG;
++    *resource = NULL;
++    if (dup->frame_acquired)
++        return DXGI_ERROR_INVALID_CALL;
++
++    for (;;)
++    {
++        if (!csfb_header_valid(h) || h->width != dup->width || h->height != dup->height)
++        {
++            /* Capture restarted or the mode changed: make the app recreate the duplication. */
++            WARN("Frame source went away or changed size.\n");
++            return DXGI_ERROR_ACCESS_LOST;
++        }
++        frame = __atomic_load_n(&h->frame_count, __ATOMIC_ACQUIRE);
++        if (frame != dup->last_frame && duplication_upload_frame(dup))
++            break;
++        if (timeout != INFINITE && GetTickCount() - start >= timeout)
++            return DXGI_ERROR_WAIT_TIMEOUT;
++        Sleep(1);
++    }
++
++    memset(info, 0, sizeof(*info));
++    QueryPerformanceCounter(&info->LastPresentTime);
++    info->AccumulatedFrames = dup->last_frame ? (UINT)(frame - dup->last_frame) : 1;
++    /* The cursor is painted into the captured frames, so report no separate pointer. */
++    info->PointerPosition.Visible = FALSE;
++    info->TotalMetadataBufferSize = sizeof(RECT);
++    dup->last_frame = frame;
++    dup->frame_acquired = TRUE;
++
++    return ID3D11Texture2D_QueryInterface(dup->texture, &IID_IDXGIResource, (void **)resource);
++}
++
++static HRESULT STDMETHODCALLTYPE dxgi_output_duplication_GetFrameDirtyRects(IDXGIOutputDuplication *iface,
++        UINT buffer_size, RECT *rects, UINT *required_size)
++{
++    struct dxgi_output_duplication *dup = impl_from_IDXGIOutputDuplication(iface);
++
++    TRACE("iface %p, buffer_size %u, rects %p, required_size %p.\n", iface, buffer_size, rects, required_size);
++
++    if (!dup->frame_acquired)
++        return DXGI_ERROR_INVALID_CALL;
++    *required_size = sizeof(RECT);
++    if (buffer_size < sizeof(RECT))
++        return DXGI_ERROR_MORE_DATA;
++    SetRect(rects, 0, 0, dup->width, dup->height);
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE dxgi_output_duplication_GetFrameMoveRects(IDXGIOutputDuplication *iface,
++        UINT buffer_size, DXGI_OUTDUPL_MOVE_RECT *rects, UINT *required_size)
++{
++    struct dxgi_output_duplication *dup = impl_from_IDXGIOutputDuplication(iface);
++
++    TRACE("iface %p, buffer_size %u, rects %p, required_size %p.\n", iface, buffer_size, rects, required_size);
++
++    if (!dup->frame_acquired)
++        return DXGI_ERROR_INVALID_CALL;
++    *required_size = 0;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE dxgi_output_duplication_GetFramePointerShape(IDXGIOutputDuplication *iface,
++        UINT buffer_size, void *buffer, UINT *required_size, DXGI_OUTDUPL_POINTER_SHAPE_INFO *shape_info)
++{
++    struct dxgi_output_duplication *dup = impl_from_IDXGIOutputDuplication(iface);
++
++    TRACE("iface %p, buffer_size %u, buffer %p, required_size %p, shape_info %p.\n",
++            iface, buffer_size, buffer, required_size, shape_info);
++
++    if (!dup->frame_acquired)
++        return DXGI_ERROR_INVALID_CALL;
++    *required_size = 0;
++    if (shape_info)
++        memset(shape_info, 0, sizeof(*shape_info));
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE dxgi_output_duplication_MapDesktopSurface(IDXGIOutputDuplication *iface,
++        DXGI_MAPPED_RECT *rect)
++{
++    TRACE("iface %p, rect %p.\n", iface, rect);
++
++    return DXGI_ERROR_UNSUPPORTED;
++}
++
++static HRESULT STDMETHODCALLTYPE dxgi_output_duplication_UnMapDesktopSurface(IDXGIOutputDuplication *iface)
++{
++    TRACE("iface %p.\n", iface);
++
++    return DXGI_ERROR_INVALID_CALL;
++}
++
++static HRESULT STDMETHODCALLTYPE dxgi_output_duplication_ReleaseFrame(IDXGIOutputDuplication *iface)
++{
++    struct dxgi_output_duplication *dup = impl_from_IDXGIOutputDuplication(iface);
++
++    TRACE("iface %p.\n", iface);
++
++    if (!dup->frame_acquired)
++        return DXGI_ERROR_INVALID_CALL;
++    dup->frame_acquired = FALSE;
++    return S_OK;
++}
++
++static const struct IDXGIOutputDuplicationVtbl dxgi_output_duplication_vtbl =
++{
++    dxgi_output_duplication_QueryInterface,
++    dxgi_output_duplication_AddRef,
++    dxgi_output_duplication_Release,
++    /* IDXGIObject methods */
++    dxgi_output_duplication_SetPrivateData,
++    dxgi_output_duplication_SetPrivateDataInterface,
++    dxgi_output_duplication_GetPrivateData,
++    dxgi_output_duplication_GetParent,
++    /* IDXGIOutputDuplication methods */
++    dxgi_output_duplication_GetDesc,
++    dxgi_output_duplication_AcquireNextFrame,
++    dxgi_output_duplication_GetFrameDirtyRects,
++    dxgi_output_duplication_GetFrameMoveRects,
++    dxgi_output_duplication_GetFramePointerShape,
++    dxgi_output_duplication_MapDesktopSurface,
++    dxgi_output_duplication_UnMapDesktopSurface,
++    dxgi_output_duplication_ReleaseFrame,
++};
++
++HRESULT dxgi_output_duplication_create(IDXGIOutput6 *output, IUnknown *device,
++        IDXGIOutputDuplication **duplication)
++{
++    struct dxgi_output_duplication *dup;
++    D3D11_TEXTURE2D_DESC desc;
++    HRESULT hr;
++
++    if (!device || !duplication)
++        return E_INVALIDARG;
++    *duplication = NULL;
++
++    if (!(dup = calloc(1, sizeof(*dup))))
++        return E_OUTOFMEMORY;
++    dup->IDXGIOutputDuplication_iface.lpVtbl = &dxgi_output_duplication_vtbl;
++    dup->refcount = 1;
++    wined3d_private_store_init(&dup->private_store);
++    IDXGIOutput6_AddRef(dup->output = output);
++
++    if (FAILED(hr = duplication_map_file(dup)))
++        goto fail;
++
++    if (FAILED(hr = IUnknown_QueryInterface(device, &IID_ID3D11Device, (void **)&dup->device)))
++    {
++        FIXME("Device %p is not a D3D11 device, only D3D11 is supported.\n", device);
++        hr = E_NOTIMPL;
++        goto fail;
++    }
++    ID3D11Device_GetImmediateContext(dup->device, &dup->context);
++
++    memset(&desc, 0, sizeof(desc));
++    desc.Width = dup->width;
++    desc.Height = dup->height;
++    desc.MipLevels = 1;
++    desc.ArraySize = 1;
++    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++    desc.SampleDesc.Count = 1;
++    desc.Usage = D3D11_USAGE_DEFAULT;
++    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
++    if (FAILED(hr = ID3D11Device_CreateTexture2D(dup->device, &desc, NULL, &dup->texture)))
++    {
++        ERR("Failed to create desktop texture, hr %#lx.\n", hr);
++        goto fail;
++    }
++
++    TRACE("Created output duplication %p.\n", dup);
++    *duplication = &dup->IDXGIOutputDuplication_iface;
++    return S_OK;
++
++fail:
++    dxgi_output_duplication_destroy(dup);
++    return hr;
++}
+diff --git a/dlls/dxgi/dxgi_private.h b/dlls/dxgi/dxgi_private.h
+index 6ecd575..7be61ed 100644
+--- a/dlls/dxgi/dxgi_private.h
++++ b/dlls/dxgi/dxgi_private.h
+@@ -156,6 +156,10 @@ HRESULT dxgi_output_create(struct dxgi_adapter *adapter, unsigned int output_idx
+         struct dxgi_output **output);
+ struct dxgi_output *unsafe_impl_from_IDXGIOutput(IDXGIOutput *iface);
+ 
++/* IDXGIOutputDuplication */
++HRESULT dxgi_output_duplication_create(IDXGIOutput6 *output, IUnknown *device,
++        IDXGIOutputDuplication **duplication);
++
+ /* IDXGIAdapter */
+ struct dxgi_adapter
+ {
+diff --git a/dlls/dxgi/output.c b/dlls/dxgi/output.c
+index e828ed0..927fd77 100644
+--- a/dlls/dxgi/output.c
++++ b/dlls/dxgi/output.c
+@@ -542,9 +542,9 @@ static HRESULT STDMETHODCALLTYPE dxgi_output_GetDisplaySurfaceData1(IDXGIOutput6
+ static HRESULT STDMETHODCALLTYPE dxgi_output_DuplicateOutput(IDXGIOutput6 *iface,
+         IUnknown *device, IDXGIOutputDuplication **output_duplication)
+ {
+-    FIXME("iface %p, device %p, output_duplication %p stub!\n", iface, device, output_duplication);
++    TRACE("iface %p, device %p, output_duplication %p.\n", iface, device, output_duplication);
+ 
+-    return E_NOTIMPL;
++    return dxgi_output_duplication_create(iface, device, output_duplication);
+ }
+ 
+ /* IDXGIOutput2 methods */
+@@ -583,11 +583,21 @@ static HRESULT STDMETHODCALLTYPE dxgi_output_DuplicateOutput1(IDXGIOutput6 *ifac
+         IUnknown *device, UINT flags, UINT format_count, const DXGI_FORMAT *formats,
+         IDXGIOutputDuplication **output_duplication)
+ {
+-    FIXME("iface %p, device %p, flags %#x, format_count %u, formats %p, "
+-            "output_duplication %p stub!\n", iface, device, flags, format_count,
+-            formats, output_duplication);
++    unsigned int i;
+ 
+-    return E_NOTIMPL;
++    TRACE("iface %p, device %p, flags %#x, format_count %u, formats %p, output_duplication %p.\n",
++            iface, device, flags, format_count, formats, output_duplication);
++
++    /* Frames are always B8G8R8A8; the caller must accept that format. */
++    for (i = 0; i < format_count; ++i)
++        if (formats[i] == DXGI_FORMAT_B8G8R8A8_UNORM) break;
++    if (i == format_count)
++    {
++        FIXME("None of the %u requested formats is B8G8R8A8_UNORM.\n", format_count);
++        return DXGI_ERROR_UNSUPPORTED;
++    }
++
++    return dxgi_output_duplication_create(iface, device, output_duplication);
+ }
+ 
+ /* IDXGIOutput6 methods */

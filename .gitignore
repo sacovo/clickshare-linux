@@ -1,0 +1,16 @@
+# Barco's app is proprietary; it comes from the Button's own CD.
+ClickShare_for_Windows.exe
+
+# Build outputs (see build-dxgi.sh and capture/Makefile)
+/dxgi.dll
+/wine-src/
+/wine-build/
+capture/cs-capture
+capture/cs-capture-pw
+capture/*-protocol.c
+capture/*-client-protocol.h
+capture/test/*.exe
+capture/test/*.dll
+capture/test/*.bmp
+capture/test/*.png
+capture/test/*.log
